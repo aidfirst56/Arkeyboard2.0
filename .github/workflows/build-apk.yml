@@ -30,7 +30,7 @@ jobs:
             rm -rf _build_src
             mkdir -p _build_src
             unzip -q "$ZIP_FILE" -d _build_src
-            SETTINGS_FILE="$(find _build_src -maxdepth 3 -name 'settings.gradle.kts' -o -name 'settings.gradle' | head -n 1 || true)"
+            SETTINGS_FILE="$(find _build_src -maxdepth 3 \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1 || true)"
             if [ -z "$SETTINGS_FILE" ]; then
               echo "ERROR: Could not find settings.gradle.kts inside $ZIP_FILE"
               exit 1
@@ -54,12 +54,38 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 34 & Build Tools
+      - name: Ensure Android SDK 34
         run: |
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "ERROR: Android SDK directory not found at $SDK_ROOT"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK_ROOT" > "${{ steps.locate.outputs.dir }}/local.properties"
+
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+
+          if [ -n "$SDKMANAGER" ]; then
+            echo "Using sdkmanager: $SDKMANAGER"
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            set -o pipefail
+            "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+          else
+            echo "sdkmanager not found; using preinstalled SDK at $SDK_ROOT"
+          fi
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
