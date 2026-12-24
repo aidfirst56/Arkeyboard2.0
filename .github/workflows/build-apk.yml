@@ -1,0 +1,83 @@
+name: Build ArKeyboard v2.0 APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-standard-apk:
+    name: Build Standard APK (v2.0)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP or locate Android project
+        id: locate
+        run: |
+          set -euo pipefail
+          PROJECT_DIR=""
+          if [ -f "ArKeyboard-v2.0.zip" ]; then
+            ZIP_FILE="ArKeyboard-v2.0.zip"
+          else
+            ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+          fi
+
+          if [ -n "${ZIP_FILE:-}" ]; then
+            echo "Extracting: $ZIP_FILE"
+            rm -rf _build_src
+            mkdir -p _build_src
+            unzip -q "$ZIP_FILE" -d _build_src
+            SETTINGS_FILE="$(find _build_src -maxdepth 3 -name 'settings.gradle.kts' -o -name 'settings.gradle' | head -n 1 || true)"
+            if [ -z "$SETTINGS_FILE" ]; then
+              echo "ERROR: Could not find settings.gradle.kts inside $ZIP_FILE"
+              exit 1
+            fi
+            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          elif [ -f "ArKeyboard/settings.gradle.kts" ]; then
+            PROJECT_DIR="ArKeyboard"
+          elif [ -f "settings.gradle.kts" ]; then
+            PROJECT_DIR="."
+          else
+            echo "ERROR: No ArKeyboard-v2.0.zip or Android project found in repo root."
+            exit 1
+          fi
+
+          echo "Using project directory: $PROJECT_DIR"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 34 & Build Tools
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Standard Debug APK
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: gradle --no-daemon assembleDebug
+
+      - name: Prepare ArKeyboard-v2.0.apk
+        run: |
+          mkdir -p out
+          cp "${{ steps.locate.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk" out/ArKeyboard-v2.0.apk
+
+      - name: Upload ArKeyboard-v2.0.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArKeyboard-v2.0-APK
+          path: out/ArKeyboard-v2.0.apk
+          retention-days: 30
