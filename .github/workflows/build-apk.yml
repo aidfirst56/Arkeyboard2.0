@@ -14,14 +14,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract latest ZIP or locate Android project
+      - name: Extract latest versioned ZIP or locate Android project
         id: locate
         run: |
           set -euo pipefail
           PROJECT_DIR=""
-          ZIP_FILE="$(find . -maxdepth 1 -type f -name 'ArKeyboard-v*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+          # Prefer highest semantic version (ArKeyboard-v2.5.zip > ArKeyboard-v2.0.zip)
+          # instead of file mtime, because git checkout resets timestamps.
+          ZIP_FILE="$(find . -maxdepth 1 -type f -name 'ArKeyboard-v*.zip' | sort -V -r | head -n 1 || true)"
           if [ -z "${ZIP_FILE:-}" ]; then
-            ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+            ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' | sort -V -r | head -n 1 || true)"
           fi
 
           if [ -n "${ZIP_FILE:-}" ]; then
@@ -46,11 +48,10 @@ jobs:
 
           GRADLE_FILE="$PROJECT_DIR/app/build.gradle.kts"
           VERSION_NAME="$(grep -oE 'versionName\s*=\s*"[^"]+"' "$GRADLE_FILE" | head -n 1 | sed -E 's/.*"([^"]+)"/\1/' || true)"
-          if [ -z "${VERSION_NAME:-}" ]; then
-            VERSION_NAME="latest"
-          fi
+          VERSION_CODE="$(grep -oE 'versionCode\s*=\s*[0-9]+' "$GRADLE_FILE" | head -n 1 | grep -oE '[0-9]+' || true)"
+          [ -n "${VERSION_NAME:-}" ] || VERSION_NAME="latest"
           echo "Using project directory: $PROJECT_DIR"
-          echo "Detected versionName: $VERSION_NAME"
+          echo "Detected versionName: $VERSION_NAME (versionCode: ${VERSION_CODE:-?})"
           echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
@@ -59,12 +60,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Cache persistent debug keystore (consistent update signature)
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: arkeyboard-debug-keystore-v1
 
       - name: Restore optional custom signing keystore from Secrets
         id: signing
@@ -82,10 +77,41 @@ jobs:
             echo "SIGNING_STORE_PASSWORD=$SIGNING_STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "SIGNING_KEY_ALIAS=$SIGNING_KEY_ALIAS" >> "$GITHUB_ENV"
             echo "SIGNING_KEY_PASSWORD=$SIGNING_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "custom=true" >> "$GITHUB_OUTPUT"
             echo "Using persistent keystore from GitHub Secrets."
           else
-            echo "Using cached debug keystore (~/.android/debug.keystore) for consistent updates."
+            echo "custom=false" >> "$GITHUB_OUTPUT"
+            echo "No custom keystore secret found; will use persistent cached debug keystore."
           fi
+
+      - name: Cache persistent debug keystore (consistent update signature)
+        if: steps.signing.outputs.custom != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: arkeyboard-debug-keystore-v1
+          restore-keys: |
+            arkeyboard-debug-keystore-
+
+      - name: Ensure debug keystore exists and print SHA-256 fingerprint
+        if: steps.signing.outputs.custom != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          KS="$HOME/.android/debug.keystore"
+          if [ ! -f "$KS" ]; then
+            echo "Creating persistent debug keystore for the first time..."
+            keytool -genkeypair -v \
+              -keystore "$KS" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=ArKeyboard Debug,O=ArKeyboard,C=US"
+          else
+            echo "Reusing cached persistent debug keystore."
+          fi
+          keytool -list -v -keystore "$KS" -storepass android -alias androiddebugkey | grep -E "SHA256:|Valid from:" || true
 
       - name: Ensure Android SDK 34
         run: |
@@ -129,12 +155,17 @@ jobs:
         working-directory: ${{ steps.locate.outputs.dir }}
         run: gradle --no-daemon assembleDebug
 
-      - name: Prepare versioned APK
+      - name: Prepare versioned APK and verify signature
         run: |
+          set -euo pipefail
           mkdir -p out
           APK_NAME="ArKeyboard-v${{ steps.locate.outputs.version }}.apk"
           cp "${{ steps.locate.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk" "out/$APK_NAME"
           echo "Built: out/$APK_NAME"
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V -r | head -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "out/$APK_NAME" | grep -E "SHA-256 digest:" || true
+          fi
 
       - name: Upload versioned APK artifact
         uses: actions/upload-artifact@v4
